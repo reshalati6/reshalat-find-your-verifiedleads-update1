@@ -261,6 +261,13 @@
                 <i data-lucide="info" class="h-4 w-4 inline mr-1 -mt-0.5"></i>
                 API keys are stored only in your browser's LocalStorage and sent directly from your browser to Google — never to any server of ours.
             </div>
+            <div class="pt-2 border-t border-slate-200 dark:border-white/5">
+                <label class="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">Lead Search History</label>
+                <p class="text-xs text-slate-500 mb-3">Every search's leads are remembered so repeat searches for the same niche/area return fresh, never-before-seen businesses. Clear this if you want to start from a clean slate.</p>
+                <button onclick="clearLeadHistory()" class="w-full flex items-center justify-center gap-2 py-2.5 rounded-xl border border-red-500/20 hover:bg-red-500/10 text-red-500 font-semibold text-sm transition-colors">
+                    <i data-lucide="trash-2" class="h-4 w-4"></i> Clear Search History / Reset Lead Cache
+                </button>
+            </div>
         </div>
         <div class="px-6 py-4 bg-slate-50 dark:bg-white/[0.02] border-t border-slate-200 dark:border-white/5 flex justify-end">
             <button onclick="saveSettings()" class="bg-gradient-to-r from-blue-600 to-blue-500 text-white px-4 py-2 rounded-lg text-sm font-bold shadow-lg shadow-blue-500/20 hover:opacity-90 transition-all">Save Changes</button>
@@ -396,7 +403,8 @@
         activeColumns: null, // set to STANDARD_COLUMNS below, once defined; per-search after that
         onlyShowVerified: false, // Phase 3: "Only Show Verified Leads" table filter state
         lastRawCount: null,      // raw lead count from the most recent search, before auto-discard
-        lastDiscardedCount: 0    // how many of those were dropped for having no usable email/phone
+        lastDiscardedCount: 0,   // how many of those were dropped for having no usable email/phone
+        seenBusinessKeys: JSON.parse(localStorage.getItem('seenBusinessKeys') || '[]') // Global de-dup history across all past searches
     };
 
     // --- Initialization ---
@@ -657,6 +665,83 @@
         }
     }
 
+    // --- Lead De-duplication / Search History ---
+    // Persists a lightweight identifier for every lead ever generated so a
+    // repeated search can exclude businesses the user has already seen,
+    // both at the OSM stage (filtering raw elements) and the Gemini stage
+    // (an explicit exclusion instruction in the prompt).
+    const SEEN_KEYS_STORAGE_KEY = 'seenBusinessKeys';
+    const MAX_SEEN_KEYS = 3000; // cap unbounded growth in localStorage
+    const MAX_EXCLUSION_NAMES_IN_PROMPT = 300; // keep prompt size sane on long histories
+
+    function normalizeKeyPart(s) {
+        return (s || '').toString().trim().toLowerCase();
+    }
+
+    function normalizeDomain(url) {
+        return normalizeKeyPart(url)
+            .replace(/^https?:\/\//, '')
+            .replace(/^www\./, '')
+            .replace(/\/.*$/, '');
+    }
+
+    // Unique-ish identifier for a lead: businessName + website domain (or
+    // address if no usable website was found). Used both to check "have we
+    // already fetched this?" and to record newly fetched leads.
+    function leadIdentifierKey(lead) {
+        const name = normalizeKeyPart(lead.businessName);
+        if (!name) return null;
+        const site = normalizeDomain(lead.websiteUrl);
+        const secondary = (site && site !== 'unavailable' && site !== 'unknown') ? site : normalizeKeyPart(lead.address);
+        return `${name}|${secondary}`;
+    }
+
+    // Just the "business name" portion of every stored key — used to filter
+    // raw OSM elements (which don't have the full enriched lead shape yet).
+    function seenBusinessNamesSet() {
+        return new Set((APP_STATE.seenBusinessKeys || []).map(k => k.split('|')[0]));
+    }
+
+    // Human-readable "name (domain)" list handed to Gemini so it knows what
+    // NOT to return again. Capped to keep prompt size reasonable.
+    function buildExclusionListText() {
+        const keys = APP_STATE.seenBusinessKeys || [];
+        if (keys.length === 0) return '';
+        return keys.slice(-MAX_EXCLUSION_NAMES_IN_PROMPT).map(k => {
+            const [name, secondary] = k.split('|');
+            return secondary ? `${name} (${secondary})` : name;
+        }).join(', ');
+    }
+
+    // Called right after discardUnusableLeads(), before rendering — records
+    // this search's leads into the persistent history so future searches
+    // for the same niche/area exclude them.
+    function recordSeenLeads(leads) {
+        const newKeys = (leads || []).map(leadIdentifierKey).filter(Boolean);
+        if (newKeys.length === 0) return;
+        const merged = (APP_STATE.seenBusinessKeys || []).concat(newKeys);
+        APP_STATE.seenBusinessKeys = Array.from(new Set(merged)).slice(-MAX_SEEN_KEYS);
+        try {
+            localStorage.setItem(SEEN_KEYS_STORAGE_KEY, JSON.stringify(APP_STATE.seenBusinessKeys));
+        } catch (e) {
+            console.warn('Could not persist seen business keys (storage may be full):', e.message);
+        }
+    }
+
+    // "Clear Search History / Reset Lead Cache" — lets the user start fresh.
+    function clearLeadHistory() {
+        const count = (APP_STATE.seenBusinessKeys || []).length;
+        if (count === 0) { alert('Your lead history is already empty.'); return; }
+        if (!confirm(`Clear your lead search history (${count} tracked businesses)? Future searches will be able to show businesses you've already fetched before.`)) return;
+        APP_STATE.seenBusinessKeys = [];
+        try {
+            localStorage.removeItem(SEEN_KEYS_STORAGE_KEY);
+        } catch (e) {
+            console.warn('Could not clear seen business keys:', e.message);
+        }
+        alert('Lead history cleared — your next search will start fresh.');
+    }
+
     // Real business discovery from OpenStreetMap. Returns [] on any failure
     // or if the niche has poor OSM coverage — caller falls back to AI-only.
     // Multiple public mirrors — CORS support and uptime vary between them,
@@ -667,7 +752,15 @@
         'https://overpass.openstreetmap.ru/api/interpreter'
     ];
 
-    async function queryOverpass(osmTags, nameKeyword, bbox, limit) {
+    // `excludeNames` (a Set of lowercased business names, from
+    // seenBusinessNamesSet()) is filtered out of the raw OSM results before
+    // they're ever handed to Gemini for enrichment — so a repeated search
+    // never re-surfaces a business we've already fetched. `limit` can be
+    // bumped (e.g. 150) by the caller to fetch a larger batch when the
+    // post-exclusion count comes up short, since Overpass's `out` clause
+    // doesn't support a true offset — over-fetching and filtering client-side
+    // is the practical way to "skip" already-seen results.
+    async function queryOverpass(osmTags, nameKeyword, bbox, limit, excludeNames) {
         if (!bbox) return [];
         const bboxStr = `${bbox.south},${bbox.west},${bbox.north},${bbox.east}`;
         const tagFilters = (osmTags && osmTags.length > 0)
@@ -701,7 +794,8 @@
                             category: tags.shop || tags.amenity || tags.craft || tags.office || ''
                         };
                     })
-                    .filter(b => b.name);
+                    .filter(b => b.name)
+                    .filter(b => !excludeNames || !excludeNames.has(normalizeKeyPart(b.name)));
             } catch (e) {
                 console.warn(`[Overpass] ${endpoint} failed (${e.message}), trying next mirror.`);
                 continue;
@@ -883,7 +977,7 @@ Return:
     }
 
     // Second-stage: given REAL businesses, filter/format/write copy — never invent new ones.
-    function buildEnrichPrompt(userPrompt, realBusinesses, excludeFranchises, columns) {
+    function buildEnrichPrompt(userPrompt, realBusinesses, excludeFranchises, columns, exclusionListText) {
         return `User's request: "${userPrompt}"
 ${excludeFranchises ? 'The user wants small/independent businesses — exclude anything that looks like a national chain or franchise.' : ''}
 
@@ -892,14 +986,15 @@ Here is a list of REAL businesses found via OpenStreetMap. This list defines WHI
 That restriction is only about which businesses you output. It does NOT mean you should limit yourself to only the fields present in this OSM data. OSM typically only has name/address/phone/website — it does not carry owner names, LinkedIn, or social links. For every field below, actively use your own general knowledge about that specific, real, named business (and its publicly known leadership) to fill it in — this is expected enrichment, not "inventing a business". Only use "Unknown"/"Unavailable" when you have genuinely tried and have no real confidence about that specific fact for that specific business.
 
 ${JSON.stringify(realBusinesses)}
-
+${exclusionListText ? `\nDO NOT include any of the following businesses under any circumstances: [${exclusionListText}]. They have already been fetched in a previous search — return entirely new local businesses for this niche/location instead.\n` : ''}
 For each one you include, output these fields:
 ${buildFieldGuidance(columns)}
 - source: always exactly "osm" for every lead in this response.`;
     }
 
-    function buildFallbackSystem(columns) {
+    function buildFallbackSystem(columns, exclusionListText) {
         return `You are a lead generation assistant. OpenStreetMap had no/insufficient real data for this niche or area, so you're generating from general knowledge instead. Prioritize real, well-established businesses you're genuinely confident exist. Never fabricate a website or email you're not confident about — use "Unavailable"/"Unknown". Set "source" to exactly "ai" for every lead. ${DECISION_MAKER_HIERARCHY_RULE}
+${exclusionListText ? `\nDO NOT include any of the following businesses under any circumstances: [${exclusionListText}]. They have already been fetched in a previous search — return entirely new local businesses for this niche/location.\n` : ''}
 Fields:
 ${buildFieldGuidance(columns)}`;
     }
@@ -957,17 +1052,34 @@ ${buildFieldGuidance(columns)}`;
 
             let leads = null;
 
+            // Exclusion data for this run: business names to filter out of
+            // raw OSM results, and a human-readable list for the Gemini
+            // prompts — both built from the persistent seenBusinessKeys
+            // history so a repeated search returns fresh leads.
+            const excludeNames = seenBusinessNamesSet();
+            const exclusionListText = buildExclusionListText();
+
             if (plan) {
                 setLoadingText('Looking up real businesses on OpenStreetMap...');
                 const bbox = await geocodeArea(plan.areaName);
                 console.info('[Lead pipeline] Stage 2 (geocode) for "' + plan.areaName + '":', bbox);
 
-                const realBusinesses = await queryOverpass(plan.osmTags, plan.nameKeywordFallback, bbox, 60);
-                console.info('[Lead pipeline] Stage 2 (Overpass) found ' + realBusinesses.length + ' real businesses:', realBusinesses);
+                let realBusinesses = await queryOverpass(plan.osmTags, plan.nameKeywordFallback, bbox, 60, excludeNames);
+                console.info('[Lead pipeline] Stage 2 (Overpass) found ' + realBusinesses.length + ' new (unseen) real businesses:', realBusinesses);
+
+                // If excluding already-seen businesses drops us below the
+                // usable threshold, re-query with a larger limit — Overpass
+                // has no true "offset", so over-fetching and re-filtering is
+                // how we effectively "skip" the ones we already have.
+                if (realBusinesses.length < 3) {
+                    setLoadingText('Fetching a wider batch to find fresh businesses...');
+                    realBusinesses = await queryOverpass(plan.osmTags, plan.nameKeywordFallback, bbox, 150, excludeNames);
+                    console.info('[Lead pipeline] Stage 2 (Overpass retry, limit 150) found ' + realBusinesses.length + ' new (unseen) real businesses.');
+                }
 
                 if (realBusinesses.length >= 3) {
                     setLoadingText(`Found ${realBusinesses.length} real businesses — formatting your leads...`);
-                    const enrichPrompt = buildEnrichPrompt(cleanedPrompt, realBusinesses, plan.excludeFranchises, activeColumns);
+                    const enrichPrompt = buildEnrichPrompt(cleanedPrompt, realBusinesses, plan.excludeFranchises, activeColumns, exclusionListText);
                     leads = await callGeminiJSON(
                         `You format real business data into the exact JSON schema requested. You never invent a NEW business that wasn't given to you — but you SHOULD use your general knowledge to fill in additional real facts (decision-maker name, LinkedIn, social links, and any custom fields) about the businesses you WERE given; that is expected enrichment, not invention. Leaving a field as "Unknown"/"Unavailable" when you could have reasonably found an answer is a worse outcome than making a genuine, honest effort first. ${DECISION_MAKER_HIERARCHY_RULE}`,
                         enrichPrompt,
@@ -976,7 +1088,7 @@ ${buildFieldGuidance(columns)}`;
                     );
                     console.info('[Lead pipeline] Using REAL OSM-backed results.');
                 } else {
-                    console.warn('[Lead pipeline] Only ' + realBusinesses.length + ' real businesses found (need 3+) — falling back to AI-only.');
+                    console.warn('[Lead pipeline] Only ' + realBusinesses.length + ' new real businesses found (need 3+) — falling back to AI-only.');
                 }
             } else {
                 console.warn('[Lead pipeline] No plan from Stage 1 — falling back to AI-only.');
@@ -986,7 +1098,7 @@ ${buildFieldGuidance(columns)}`;
             // fall back to the original AI-only generation, clearly labeled. ---
             if (!leads) {
                 setLoadingText('Generating leads from AI knowledge...');
-                leads = await callGeminiJSON(buildFallbackSystem(activeColumns), cleanedPrompt, dynamicSchema, setLoadingText);
+                leads = await callGeminiJSON(buildFallbackSystem(activeColumns, exclusionListText), cleanedPrompt, dynamicSchema, setLoadingText);
             }
 
             if (!Array.isArray(leads)) {
@@ -1003,6 +1115,12 @@ ${buildFieldGuidance(columns)}`;
             leads = discardUnusableLeads(leads);
             APP_STATE.lastRawCount = rawCount;
             APP_STATE.lastDiscardedCount = rawCount - leads.length;
+
+            // Record these leads into the persistent de-dup history right
+            // after discarding unusable ones and before they're rendered,
+            // so the very next search (even before this one finishes
+            // rendering) already excludes them.
+            recordSeenLeads(leads);
 
             // Assign Leads
             APP_STATE.leads = leads;
